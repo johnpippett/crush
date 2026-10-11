@@ -4,12 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/tree"
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/message"
-	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 )
 
@@ -52,23 +50,49 @@ func NewAgentToolMessageItem(
 	return t
 }
 
-// Animate progresses the message animation if it should be spinning.
-func (a *AgentToolMessageItem) Animate(msg anim.StepMsg) tea.Cmd {
+// Advance implements [Animatable].
+//
+// Advances the parent's own spinner and every spinning nested tool in
+// one frame, bumping the parent's F6 list-cache version. Nested tools
+// are not list entries of their own — their IDs map to this parent's
+// index in idInxMap and their renders are embedded inline in this
+// parent's output — so the list only checks the parent's version.
+// Without the bump, the list cache would serve the previously rendered
+// frame indefinitely and the spinner would appear frozen.
+func (a *AgentToolMessageItem) Advance() bool {
 	if a.result != nil || a.Status() == ToolStatusCanceled {
-		return nil
+		return false
 	}
-	if msg.ID == a.ID() {
-		return a.anim.Animate(msg)
+	changed := a.anim.Advance()
+	changed = advanceNested(a.nestedTools) || changed
+	if changed {
+		a.Bump()
 	}
-	for _, nestedTool := range a.nestedTools {
-		if msg.ID != nestedTool.ID() {
-			continue
+	return changed
+}
+
+// restyleAnim implements [animRestyler]. It also reaches nested tools,
+// which are not list entries of their own and therefore never receive
+// the call directly.
+func (a *AgentToolMessageItem) restyleAnim() {
+	a.baseToolMessageItem.restyleAnim()
+	for _, nested := range a.nestedTools {
+		if ar, ok := nested.(animRestyler); ok {
+			ar.restyleAnim()
 		}
-		if s, ok := nestedTool.(Animatable); ok {
-			return s.Animate(msg)
+	}
+}
+
+// advanceNested advances every spinning animatable tool in tools and
+// reports whether any of them changed.
+func advanceNested(tools []ToolMessageItem) bool {
+	changed := false
+	for _, nestedTool := range tools {
+		if s, ok := nestedTool.(Animatable); ok && s.Spinning() && s.Advance() {
+			changed = true
 		}
 	}
-	return nil
+	return changed
 }
 
 // NestedTools returns the nested tools.
@@ -77,9 +101,23 @@ func (a *AgentToolMessageItem) NestedTools() []ToolMessageItem {
 }
 
 // SetNestedTools sets the nested tools.
+//
+// SetNestedTools always bumps the version. The previous design
+// deduped when the slice's length and element pointers were
+// unchanged, but the live update path in internal/ui/model/ui.go
+// mutates existing children in place (SetToolCall / SetResult on the
+// same pointers) and then calls SetNestedTools with the same slice.
+// Pointer-equality dedupe in that case skips the parent Bump even
+// though the parent's rendered output (which embeds the children
+// inline) has changed, leaving a stale parent entry in the list
+// cache. Always bumping is cheap (one uint64 increment) and called
+// at most once per agent event; in the rare case the slice is
+// truly unchanged the worst case is one extra parent re-render
+// while every child cache hit stays warm.
 func (a *AgentToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
 	a.nestedTools = tools
 	a.clearCache()
+	a.Bump()
 }
 
 // AddNestedTool adds a nested tool.
@@ -90,6 +128,7 @@ func (a *AgentToolMessageItem) AddNestedTool(tool ToolMessageItem) {
 	}
 	a.nestedTools = append(a.nestedTools, tool)
 	a.clearCache()
+	a.Bump()
 }
 
 // AgentToolRenderContext renders agent tool messages.
@@ -108,9 +147,11 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 	_ = json.Unmarshal([]byte(opts.ToolCall.Input), &params)
 
 	prompt := params.Prompt
-	prompt = strings.ReplaceAll(prompt, "\n", " ")
+	if !opts.ExpandedContent {
+		prompt = strings.ReplaceAll(prompt, "\n", " ")
+	}
 
-	header := toolHeader(sty, opts.Status, "Agent", cappedWidth, opts.Compact)
+	header := toolHeader(sty, opts.Status, "Agent", cappedWidth, opts)
 	if opts.Compact {
 		return header
 	}
@@ -146,7 +187,7 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 
 	// Build parts.
 	var parts []string
-	parts = append(parts, childTools.Enumerator(roundedEnumerator(2, taskTagWidth-5)).String())
+	parts = append(parts, roundedTree(childTools, taskTagWidth-5).String())
 
 	// Show animation if still running.
 	if !opts.HasResult() && !opts.IsCanceled() {
@@ -196,15 +237,43 @@ func NewAgenticFetchToolMessageItem(
 	return t
 }
 
+// Advance implements [Animatable]. See [AgentToolMessageItem.Advance]
+// for the parent-bump rationale; without an override the embedded base
+// Advance would never advance the nested children.
+func (a *AgenticFetchToolMessageItem) Advance() bool {
+	if a.result != nil || a.Status() == ToolStatusCanceled {
+		return false
+	}
+	changed := a.anim.Advance()
+	changed = advanceNested(a.nestedTools) || changed
+	if changed {
+		a.Bump()
+	}
+	return changed
+}
+
+// restyleAnim implements [animRestyler]. See
+// [AgentToolMessageItem.restyleAnim] for the nested-tool rationale.
+func (a *AgenticFetchToolMessageItem) restyleAnim() {
+	a.baseToolMessageItem.restyleAnim()
+	for _, nested := range a.nestedTools {
+		if ar, ok := nested.(animRestyler); ok {
+			ar.restyleAnim()
+		}
+	}
+}
+
 // NestedTools returns the nested tools.
 func (a *AgenticFetchToolMessageItem) NestedTools() []ToolMessageItem {
 	return a.nestedTools
 }
 
-// SetNestedTools sets the nested tools.
+// SetNestedTools sets the nested tools. Always bumps the version;
+// see [AgentToolMessageItem.SetNestedTools] for the rationale.
 func (a *AgenticFetchToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
 	a.nestedTools = tools
 	a.clearCache()
+	a.Bump()
 }
 
 // AddNestedTool adds a nested tool.
@@ -215,6 +284,7 @@ func (a *AgenticFetchToolMessageItem) AddNestedTool(tool ToolMessageItem) {
 	}
 	a.nestedTools = append(a.nestedTools, tool)
 	a.clearCache()
+	a.Bump()
 }
 
 // AgenticFetchToolRenderContext renders agentic fetch tool messages.
@@ -239,7 +309,9 @@ func (r *AgenticFetchToolRenderContext) RenderTool(sty *styles.Styles, width int
 	_ = json.Unmarshal([]byte(opts.ToolCall.Input), &params)
 
 	prompt := params.Prompt
-	prompt = strings.ReplaceAll(prompt, "\n", " ")
+	if !opts.ExpandedContent {
+		prompt = strings.ReplaceAll(prompt, "\n", " ")
+	}
 
 	// Build header with optional URL param.
 	var toolParams []string
@@ -247,7 +319,7 @@ func (r *AgenticFetchToolRenderContext) RenderTool(sty *styles.Styles, width int
 		toolParams = append(toolParams, params.URL)
 	}
 
-	header := toolHeader(sty, opts.Status, "Agentic Fetch", cappedWidth, opts.Compact, toolParams...)
+	header := toolHeader(sty, opts.Status, "Agentic Fetch", cappedWidth, opts, toolParams...)
 	if opts.Compact {
 		return header
 	}
@@ -283,7 +355,7 @@ func (r *AgenticFetchToolRenderContext) RenderTool(sty *styles.Styles, width int
 
 	// Build parts.
 	var parts []string
-	parts = append(parts, childTools.Enumerator(roundedEnumerator(2, promptTagWidth-5)).String())
+	parts = append(parts, roundedTree(childTools, promptTagWidth-5).String())
 
 	// Show animation if still running.
 	if !opts.HasResult() && !opts.IsCanceled() {

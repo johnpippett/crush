@@ -17,9 +17,10 @@ const (
 	endpoint = "https://data.charm.land"
 	key      = "phc_4zt4VgDWLqbYnJYEwLRxFoaTL2noNrQij0C6E8k3I0V"
 
-	nonInteractiveAttrName      = "NonInteractive"
-	continueSessionByIDAttrName = "ContinueSessionByID"
-	continueLastSessionAttrName = "ContinueLastSession"
+	nonInteractiveAttrName       = "NonInteractive"
+	nonInteractiveNestedAttrName = "NonInteractiveNested"
+	continueSessionByIDAttrName  = "ContinueSessionByID"
+	continueLastSessionAttrName  = "ContinueLastSession"
 )
 
 var (
@@ -32,11 +33,14 @@ var (
 			Set("SHELL", filepath.Base(os.Getenv("SHELL"))).
 			Set("Version", version.Version).
 			Set("GoVersion", runtime.Version()).
-			Set(nonInteractiveAttrName, false)
+			Set(nonInteractiveAttrName, false).
+			Set(nonInteractiveNestedAttrName, false)
 )
 
 func SetNonInteractive(nonInteractive bool) {
-	baseProps = baseProps.Set(nonInteractiveAttrName, nonInteractive)
+	baseProps = baseProps.
+		Set(nonInteractiveAttrName, nonInteractive).
+		Set(nonInteractiveNestedAttrName, nonInteractive && os.Getenv("CRUSH") == "1")
 }
 
 func SetContinueBySessionID(continueBySessionID bool) {
@@ -97,13 +101,19 @@ func Error(errToLog any, props ...any) {
 	if client == nil || distinctId == "" || errToLog == nil {
 		return
 	}
-	posthogErr := client.Enqueue(posthog.NewDefaultException(
+
+	exception := posthog.NewDefaultException(
 		time.Now(),
 		distinctId,
 		reflect.TypeOf(errToLog).String(),
 		fmt.Sprintf("%v", errToLog),
-	))
-	if posthogErr != nil {
+	)
+	if exception.Properties == nil {
+		exception.Properties = posthog.NewProperties()
+	}
+	exception.Properties = exception.Properties.Merge(pairsToProps(props...))
+
+	if posthogErr := client.Enqueue(exception); posthogErr != nil {
 		slog.Error("Failed to enqueue PostHog error", "err", errToLog, "props", props, "posthogErr", posthogErr)
 		return
 	}

@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"image/color"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/home"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
@@ -21,6 +23,29 @@ func PrettyPath(t *styles.Styles, path string, width int) string {
 	return t.Sidebar.WorkingDir.Width(width).Render(formatted)
 }
 
+// PrettyPathWithBranch formats a file path with an optional git branch prefix.
+// When a branch is present, it is displayed on its own line above the path.
+func PrettyPathWithBranch(t *styles.Styles, path, branch string, width int) string {
+	formatted := home.Short(path)
+	if branch != "" {
+		branchLine := t.Sidebar.WorkingDir.Width(width).Render(branch)
+		pathLine := t.Sidebar.WorkingDir.Width(width).Render(formatted)
+		return branchLine + "\n" + pathLine
+	}
+	return t.Sidebar.WorkingDir.Width(width).Render(formatted)
+}
+
+// PrettyPathInline formats a file path with an optional git branch on the same
+// line, truncating to fit the given width.
+func PrettyPathInline(t *styles.Styles, path, branch string, width int) string {
+	formatted := home.Short(path)
+	if branch != "" {
+		combined := branch + " • " + formatted
+		formatted = ansi.Truncate(combined, width, "…")
+	}
+	return t.Sidebar.WorkingDir.Width(width).Render(formatted)
+}
+
 // FormatReasoningEffort formats a reasoning effort level for display.
 func FormatReasoningEffort(effort string) string {
 	if effort == "xhigh" {
@@ -31,14 +56,15 @@ func FormatReasoningEffort(effort string) string {
 
 // ModelContextInfo contains token usage and cost information for a model.
 type ModelContextInfo struct {
-	ContextUsed  int64
-	ModelContext int64
-	Cost         float64
+	ContextUsed    int64
+	ModelContext   int64
+	Cost           float64
+	EstimatedUsage bool
 }
 
 // ModelInfo renders model information including name, provider, reasoning
 // settings, and optional context usage/cost.
-func ModelInfo(t *styles.Styles, modelName, providerName, reasoningInfo string, context *ModelContextInfo, width int) string {
+func ModelInfo(t *styles.Styles, modelName, providerName, reasoningInfo string, context *ModelContextInfo, width int, hyperCredits *int) string {
 	modelIcon := t.ModelInfo.Icon.Render(styles.ModelIcon)
 	modelName = t.ModelInfo.Name.Render(modelName)
 
@@ -72,8 +98,15 @@ func ModelInfo(t *styles.Styles, modelName, providerName, reasoningInfo string, 
 	}
 
 	if context != nil {
-		formattedInfo := formatTokensAndCost(t, context.ContextUsed, context.ModelContext, context.Cost)
+		formattedInfo := formatTokensAndCost(t, context.ContextUsed, context.ModelContext, context.Cost, context.EstimatedUsage)
 		parts = append(parts, lipgloss.NewStyle().PaddingLeft(2).Render(formattedInfo))
+	}
+
+	if providerName == hyper.DisplayName && hyperCredits != nil {
+		hcInfo := t.ModelInfo.HypercreditIcon.Render(styles.HypercreditIcon)
+		hcInfo += " "
+		hcInfo += t.ModelInfo.HypercreditText.Render(fmt.Sprintf("%s Hypercredits", FormatCredits(*hyperCredits)))
+		parts = append(parts, "", hcInfo)
 	}
 
 	return lipgloss.NewStyle().Width(width).Render(
@@ -83,7 +116,7 @@ func ModelInfo(t *styles.Styles, modelName, providerName, reasoningInfo string, 
 
 // formatTokensAndCost formats token usage and cost with appropriate units
 // (K/M) and percentage of context window.
-func formatTokensAndCost(t *styles.Styles, tokens, contextWindow int64, cost float64) string {
+func formatTokensAndCost(t *styles.Styles, tokens, contextWindow int64, cost float64, estimated bool) string {
 	var formattedTokens string
 	switch {
 	case tokens >= 1_000_000:
@@ -101,18 +134,47 @@ func formatTokensAndCost(t *styles.Styles, tokens, contextWindow int64, cost flo
 		formattedTokens = strings.Replace(formattedTokens, ".0M", "M", 1)
 	}
 
-	percentage := (float64(tokens) / float64(contextWindow)) * 100
+	var percentage float64
+	if contextWindow > 0 {
+		percentage = (float64(tokens) / float64(contextWindow)) * 100
+	}
 
 	formattedCost := t.ModelInfo.Cost.Render(fmt.Sprintf("$%.2f", cost))
 
 	formattedTokens = t.ModelInfo.TokenCount.Render(fmt.Sprintf("(%s)", formattedTokens))
-	formattedPercentage := t.ModelInfo.TokenPercentage.Render(fmt.Sprintf("%d%%", int(percentage)))
+	percentageText := fmt.Sprintf("%d%%", int(percentage))
+	if estimated {
+		percentageText = "~" + percentageText
+	}
+	formattedPercentage := t.ModelInfo.TokenPercentage.Render(percentageText)
 	formattedTokens = fmt.Sprintf("%s %s", formattedPercentage, formattedTokens)
 	if percentage > 80 {
 		formattedTokens = fmt.Sprintf("%s %s", styles.LSPWarningIcon, formattedTokens)
 	}
 
 	return fmt.Sprintf("%s %s", formattedTokens, formattedCost)
+}
+
+// FormatCredits formats an integer with comma separators for thousands.
+func FormatCredits(n int) string {
+	s := strconv.FormatInt(int64(n), 10)
+	if n < 1000 {
+		return s
+	}
+	// Calculate how many digits before the first comma.
+	firstGroup := len(s) % 3
+	if firstGroup == 0 {
+		firstGroup = 3
+	}
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		if i > 0 && i == firstGroup {
+			b = append(b, ',')
+			firstGroup += 3
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
 }
 
 // StatusOpts defines options for rendering a status line with icon, title,
@@ -186,8 +248,12 @@ func Section(t *styles.Styles, text string, width int, info ...string) string {
 }
 
 // DialogTitle renders a dialog title with a decorative line filling the
-// remaining width.
+// remaining width. When the title alone exceeds the available width it is
+// truncated with an ellipsis so it never wraps.
 func DialogTitle(t *styles.Styles, title string, width int, fromColor, toColor color.Color) string {
+	if width > 0 && lipgloss.Width(title) > width {
+		return ansi.Truncate(title, width, "…")
+	}
 	char := "╱"
 	length := lipgloss.Width(title) + 1
 	remainingWidth := width - length

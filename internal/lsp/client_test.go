@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -14,8 +15,6 @@ import (
 )
 
 func TestClient(t *testing.T) {
-	ctx := context.Background()
-
 	// Create a simple config for testing
 	cfg := config.LSPConfig{
 		Command:   "$THE_CMD", // Use echo as a dummy command that won't fail
@@ -26,7 +25,7 @@ func TestClient(t *testing.T) {
 
 	// Test creating a powernap client - this will likely fail with echo
 	// but we can still test the basic structure
-	client, err := New(ctx, "test", cfg, config.NewEnvironmentVariableResolver(env.NewFromMap(map[string]string{
+	client, err := New("test", cfg, config.NewShellVariableResolver(env.NewFromMap(map[string]string{
 		"THE_CMD": "echo",
 	})), ".", false)
 	if err != nil {
@@ -61,6 +60,42 @@ func TestClient(t *testing.T) {
 	}
 }
 
+// TestNew_ExpansionFailure_Args pins that a failing $(cmd) in LSP
+// args surfaces as a load error prefixed "invalid lsp args:" and that
+// no client is returned. Mirrors the MCP contract where expansion
+// failure hard-stops transport creation rather than silently running
+// with an empty or literal value.
+func TestNew_ExpansionFailure_Args(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.LSPConfig{
+		Command: "echo",
+		Args:    []string{"--root", "$(false)"},
+	}
+	resolver := config.NewShellVariableResolver(env.NewFromMap(map[string]string{}))
+
+	client, err := New("test-args-fail", cfg, resolver, ".", false)
+	require.Error(t, err)
+	require.Nil(t, client, "client must not start when args expansion fails")
+	require.Contains(t, err.Error(), "invalid lsp args")
+}
+
+// TestNew_ExpansionFailure_Env pins the same contract for env values.
+func TestNew_ExpansionFailure_Env(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.LSPConfig{
+		Command: "echo",
+		Env:     map[string]string{"BAD": "$(false)"},
+	}
+	resolver := config.NewShellVariableResolver(env.NewFromMap(map[string]string{}))
+
+	client, err := New("test-env-fail", cfg, resolver, ".", false)
+	require.Error(t, err)
+	require.Nil(t, client, "client must not start when env expansion fails")
+	require.Contains(t, err.Error(), "invalid lsp env")
+}
+
 func TestNilClient(t *testing.T) {
 	t.Parallel()
 
@@ -74,6 +109,8 @@ func TestNilClient(t *testing.T) {
 	c.WaitForDiagnostics(context.Background(), time.Second)
 }
 
+// newTestClient builds a stopped client. Tests that wait on it run under
+// synctest, since real timers stall on CI.
 func newTestClient() *Client {
 	c := &Client{
 		name:        "test",
@@ -87,76 +124,83 @@ func newTestClient() *Client {
 func TestWaitForDiagnostics_NoChange(t *testing.T) {
 	t.Parallel()
 
-	c := newTestClient()
-	start := time.Now()
-	c.WaitForDiagnostics(t.Context(), 5*time.Second)
-	elapsed := time.Since(start)
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient()
+		start := time.Now()
+		c.WaitForDiagnostics(t.Context(), 5*time.Second)
+		elapsed := time.Since(start)
 
-	// Should return early via firstChangeDeadline (~1s), not the full timeout.
-	require.Less(t, elapsed, 2*time.Second, "should return early when no diagnostics change")
+		// Should return early via firstChangeDeadline (1s), not the full timeout.
+		require.Equal(t, time.Second, elapsed, "should return early when no diagnostics change")
+	})
 }
 
 func TestWaitForDiagnostics_ImmediateChange(t *testing.T) {
 	t.Parallel()
 
-	c := newTestClient()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient()
 
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		c.diagnostics.Set(protocol.DocumentURI("file:///test.go"), nil)
-	}()
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			c.diagnostics.Set(protocol.DocumentURI("file:///test.go"), nil)
+		}()
 
-	start := time.Now()
-	c.WaitForDiagnostics(t.Context(), 5*time.Second)
-	elapsed := time.Since(start)
+		start := time.Now()
+		c.WaitForDiagnostics(t.Context(), 5*time.Second)
+		elapsed := time.Since(start)
 
-	// Should detect the change and then settle (~300ms settle + overhead).
-	require.Less(t, elapsed, 2*time.Second, "should return after settling, not full timeout")
-	require.Greater(t, elapsed, 200*time.Millisecond, "should wait for settle duration")
+		// Should detect the change and then settle for 300ms.
+		require.GreaterOrEqual(t, elapsed, 400*time.Millisecond, "should wait for settle duration")
+		require.Less(t, elapsed, time.Second, "should return after settling, not full timeout")
+	})
 }
 
 func TestWaitForDiagnostics_RepeatedChanges(t *testing.T) {
 	t.Parallel()
 
-	c := newTestClient()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient()
 
-	// Simulate an LSP server that publishes diagnostics in bursts.
-	go func() {
-		for i := range 5 {
-			time.Sleep(50 * time.Millisecond)
-			c.diagnostics.Set(protocol.DocumentURI("file:///test.go"), []protocol.Diagnostic{
-				{Message: fmt.Sprintf("diag-%d", i)},
-			})
-		}
-	}()
+		// Simulate an LSP server that publishes diagnostics in bursts.
+		go func() {
+			for i := range 5 {
+				time.Sleep(50 * time.Millisecond)
+				c.diagnostics.Set(protocol.DocumentURI("file:///test.go"), []protocol.Diagnostic{
+					{Message: fmt.Sprintf("diag-%d", i)},
+				})
+			}
+		}()
 
-	start := time.Now()
-	c.WaitForDiagnostics(t.Context(), 5*time.Second)
-	elapsed := time.Since(start)
+		start := time.Now()
+		c.WaitForDiagnostics(t.Context(), 5*time.Second)
+		elapsed := time.Since(start)
 
-	// Should wait for diagnostics to settle after the burst finishes.
-	// Burst lasts ~250ms, then 300ms settle window, so total ~550ms+.
-	require.Less(t, elapsed, 2*time.Second, "should return after settling, not full timeout")
-	require.Greater(t, elapsed, 400*time.Millisecond, "should wait for all changes to settle")
+		// Burst lasts 250ms, then a 300ms settle window.
+		require.GreaterOrEqual(t, elapsed, 550*time.Millisecond, "should wait for all changes to settle")
+		require.Less(t, elapsed, time.Second, "should return after settling, not full timeout")
+	})
 }
 
 func TestWaitForDiagnostics_ContextCancellation(t *testing.T) {
 	t.Parallel()
 
-	c := newTestClient()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestClient()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		cancel()
-	}()
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			cancel()
+		}()
 
-	start := time.Now()
-	c.WaitForDiagnostics(ctx, 5*time.Second)
-	elapsed := time.Since(start)
+		start := time.Now()
+		c.WaitForDiagnostics(ctx, 5*time.Second)
+		elapsed := time.Since(start)
 
-	require.Less(t, elapsed, 1*time.Second, "should return shortly after context cancellation")
+		require.Equal(t, 200*time.Millisecond, elapsed, "should return as soon as the context is cancelled")
+	})
 }
 
 func TestWaitForDiagnostics_NilClient(t *testing.T) {

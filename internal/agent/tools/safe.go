@@ -1,6 +1,10 @@
 package tools
 
-import "runtime"
+import (
+	"runtime"
+	"slices"
+	"strings"
+)
 
 var safeCommands = []string{
 	// Bash builtins and core utils
@@ -9,7 +13,6 @@ var safeCommands = []string{
 	"df",
 	"du",
 	"echo",
-	"env",
 	"free",
 	"groups",
 	"hostname",
@@ -19,10 +22,8 @@ var safeCommands = []string{
 	"ls",
 	"nice",
 	"nohup",
-	"printenv",
 	"ps",
 	"pwd",
-	"set",
 	"time",
 	"timeout",
 	"top",
@@ -52,6 +53,25 @@ var safeCommands = []string{
 	"git show",
 	"git status",
 	"git tag",
+}
+
+var chainingMetacharacters = []string{
+	";",
+	"|",
+	"&&",
+	"$(",
+	"`",
+	"\n",
+	"\r",
+}
+
+// containsCommandChaining reports whether s contains shell metacharacters
+// that enable command chaining or substitution. Line breaks count as
+// metacharacters because the shell treats a newline as a command separator.
+func containsCommandChaining(s string) bool {
+	return slices.ContainsFunc(chainingMetacharacters, func(c string) bool {
+		return strings.Contains(s, c)
+	})
 }
 
 func init() {

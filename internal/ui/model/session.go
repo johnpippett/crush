@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/diff"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/history"
+	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -26,6 +27,7 @@ type loadSessionMsg struct {
 	session   *session.Session
 	files     []SessionFile
 	readFiles []string
+	messages  []message.Message
 }
 
 // lspFilePaths returns deduplicated file paths from both modified and read
@@ -64,8 +66,13 @@ type SessionFile struct {
 // the diff statistics (additions and deletions) for each file in the session.
 // It returns a tea.Cmd that, when executed, fetches the session data and
 // returns a sessionFilesLoadedMsg containing the processed session files.
+//
+// The returned batch also reports the new current-session selection to
+// the workspace so the server can update its per-client presence map.
+// That report is fire-and-forget: errors are logged at debug and the
+// UI never blocks on the call.
 func (m *UI) loadSession(sessionID string) tea.Cmd {
-	return func() tea.Msg {
+	load := func() tea.Msg {
 		session, err := m.com.Workspace.GetSession(context.Background(), sessionID)
 		if err != nil {
 			return util.ReportError(err)
@@ -81,11 +88,34 @@ func (m *UI) loadSession(sessionID string) tea.Cmd {
 			slog.Error("Failed to load read files for session", "error", err)
 		}
 
+		// Read the transcript here, not in Update: a long session is tens
+		// of megabytes and would freeze the event loop while it loads.
+		messages, err := m.com.Workspace.ListMessages(context.Background(), sessionID)
+		if err != nil {
+			return util.ReportError(err)
+		}
+
 		return loadSessionMsg{
 			session:   &session,
 			files:     sessionFiles,
 			readFiles: readFiles,
+			messages:  messages,
 		}
+	}
+	return tea.Batch(load, m.reportCurrentSession(sessionID))
+}
+
+// reportCurrentSession returns a fire-and-forget tea.Cmd that
+// informs the workspace which session this client is currently
+// viewing. Errors are logged at debug only; the call is a hint
+// for server-side presence tracking, not correctness-critical
+// state.
+func (m *UI) reportCurrentSession(sessionID string) tea.Cmd {
+	return func() tea.Msg {
+		if err := m.com.Workspace.SetCurrentSession(context.Background(), sessionID); err != nil {
+			slog.Debug("Failed to report current session", "session_id", sessionID, "error", err)
+		}
+		return nil
 	}
 }
 
@@ -213,7 +243,12 @@ func fileList(t *styles.Styles, cwd string, filesWithChanges []SessionFile, widt
 			filePath = rel
 		}
 		filePath = fsext.DirTrim(filePath, 2)
-		filePath = ansi.Truncate(filePath, width-(lipgloss.Width(extraContent)-2), "…")
+		suffix := ""
+		if extraContent != "" {
+			suffix = " " + extraContent
+		}
+		maxPathWidth := max(width-lipgloss.Width(suffix), 0)
+		filePath = ansi.Truncate(filePath, maxPathWidth, "…")
 
 		line := t.Files.Path.Render(filePath)
 		if extraContent != "" {
